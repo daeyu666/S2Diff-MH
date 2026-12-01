@@ -41,13 +41,14 @@ def profile_ours(argv):
     p.add_argument("--warmup", type=int, required=True)
     p.add_argument("--repeats", type=int, required=True)
     p.add_argument("--no_checkpoints", action="store_true")
+    p.add_argument("--diffusion_output", choices=("state", "terminal_correction"),
+                   help="Ours diffusion output mode; also supported inside --ours_args")
     p.add_argument("--ours_args", nargs=argparse.REMAINDER, default=[])
     opts = p.parse_args(argv)
 
     # Import the common measurement functions without adding the other
     # repository to sys.path: both repos have a config and model namespace.
     common = runpy.run_path(str(opts._runner))
-    import os
     # Make the S2Diff checkout take precedence for its internal imports (also
     # when Python is configured not to prepend the script directory).
     if not sys.path or sys.path[0] != str(ROOT):
@@ -58,7 +59,11 @@ def profile_ours(argv):
     lr, msi, srf = common["load_pair"](opts._pair, device)
     parser = pipeline.build_arg_parser(fixed_suite=True)
     parser.set_defaults(stage="test")
+    if opts.diffusion_output is not None:
+        parser.set_defaults(diffusion_output=opts.diffusion_output)
     args = parser.parse_args(opts.ours_args)
+    if opts.diffusion_output is not None and args.diffusion_output != opts.diffusion_output:
+        parser.error("Conflicting --diffusion_output values at top level and inside --ours_args")
     if (args.dataset, args.stage, args.variant, args.test_size, args.patch_size, args.stride,
             args.scale_ratio, args.mtf_nyquist, args.psf_truncate, args.srf_interp,
             args.max_translation, args.max_rotation_deg, args.max_local_px,
@@ -71,12 +76,7 @@ def profile_ours(argv):
         if args.refiner_checkpoint or args.geometry_checkpoint or args.diffusion_checkpoint:
             parser.error("--no_checkpoints does not accept explicit geometry/diffusion/refiner weights")
     else:
-        refiner_path = args.refiner_checkpoint or os.path.join(
-            args.checkpoint_root, args.save_name or
-            f"PaviaU_innovation3_gigi_cdrdi_full_k{args.geometry_steps}"
-        )
-        if not args.refiner_checkpoint and not refiner_path.endswith(".pth"):
-            refiner_path += ".pth"
+        refiner_path = args.refiner_checkpoint or pipeline._checkpoint_path(args)
         args.refiner_checkpoint = str(Path(refiner_path).resolve())
         if not Path(args.refiner_checkpoint).is_file():
             raise FileNotFoundError(f"Refiner checkpoint not found: {args.refiner_checkpoint}")
@@ -94,8 +94,12 @@ def profile_ours(argv):
     row = common["measure"](lambda: predict(lr, msi), modules, device,
                             warmup=opts.warmup, repeats=opts.repeats,
                             threads=opts.cpu_threads, seed=opts.seed)
-    row.update(diffusion_steps=details["diffusion_steps"], geometry_steps=details["geometry_steps"],
+    row.update(diffusion_output=args.diffusion_output,
+               diffusion_steps=details["diffusion_steps"], geometry_steps=details["geometry_steps"],
                backbone_width=args.diffusion_base_channels)
+    print(f"BENCHMARK_OURS diffusion_output={args.diffusion_output} "
+          f"geometry_steps={args.geometry_steps} diffusion_steps={args.diffusion_steps} "
+          f"weight_source={'initialized' if opts.no_checkpoints else 'checkpoint'}", flush=True)
     if not opts.no_checkpoints:
         row["checkpoint"] = "; ".join(details[key] for key in
                                      ("geometry_checkpoint", "diffusion_checkpoint", "refiner_checkpoint"))

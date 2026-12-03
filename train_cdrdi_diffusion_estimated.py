@@ -12,7 +12,10 @@ This trainer closes that train/test operator gap without flow supervision:
   4. fine-tune Raw-Direct on observation-anchored phi_hat trajectories.
 
 GT geometry is used only to create the synthetic sensor observation and to
-report geometry EPE.  It is never passed to CDRDI or to the diffusion model.
+report geometry EPE during training. It is never passed to CDRDI or the
+training predictor. The optional explicit-registration control replaces
+steps 3/4 by inverse-registering actual observed LR-HSI and anchoring the
+registered physical process to that resampled observation.
 """
 
 from __future__ import annotations
@@ -37,14 +40,15 @@ from data_loader import build_loaders, build_train_val_test_loaders
 from degradations.deformation_aware import DeformationAwareProgressiveDegradation
 from innovation1 import build_progressive_process, model_predict, reconstruct_from_terminal_lr
 from losses import SAMLoss
+from explicit_lr_registration import inverse_register_lr
 from main import build_model
 from metrics import MetricAverager, calc_metrics
 from models.cdrdi_residual_solver import LearnedPhysicalResidualSolver
 from train_cdrdi_diffusion_oracle import sample_training_geometry
-from utils import CSVLogger, AverageMeter, ensure_dir, get_device, load_checkpoint, save_checkpoint, set_seed
+from utils import CSVLogger, AverageMeter, ensure_dir, load_checkpoint, save_checkpoint, set_seed
 
 
-def parse_args():
+def parse_args(argv=None, defaults=None):
     p = argparse.ArgumentParser(description="Stage-2D estimated-phi-aware diffusion fine-tuning")
     p.add_argument("--dataset", choices=["PaviaU", "Houston13", "Chikusei", "CAVE", "Botswana", "Augsburg"], default="PaviaU")
     p.add_argument("--data_root", default="./data/raw")
@@ -100,7 +104,16 @@ def parse_args():
     )
     p.add_argument("--resume", default="")
     p.add_argument("--save_name", default="")
-    return p.parse_args()
+    p.add_argument("--acquisition_strategy", choices=("deformation_aware", "explicit_registration"),
+                   default="deformation_aware")
+    p.add_argument("--diffusion_output", choices=("state", "terminal_correction"), default="state")
+    p.add_argument("--inverse_iterations", type=int, default=40)
+    p.add_argument("--inverse_tolerance", type=float, default=1e-4)
+    p.add_argument("--inverse_valid_margin_lr", type=int, default=3)
+    p.add_argument("--inverse_residual_tolerance", type=float, default=0.10)
+    if defaults:
+        p.set_defaults(**defaults)
+    return p.parse_args(argv)
 
 
 def _make_generator(device: torch.device, seed: int) -> torch.Generator:
@@ -179,6 +192,19 @@ def observation_anchored_batch_state(
     return out
 
 
+def acquisition_pair(base_process, deform_process, observed, rigid, local, args):
+    """Change the acquisition path only; never resynthesize aligned LR from GT."""
+    if getattr(args, "acquisition_strategy", "deformation_aware") == "deformation_aware":
+        return deform_process, observed
+    registered, _, _ = inverse_register_lr(
+        observed, rigid, local, scale_ratio=args.scale_ratio,
+        iterations=args.inverse_iterations, tolerance=args.inverse_tolerance,
+        valid_margin_lr=args.inverse_valid_margin_lr,
+        residual_tolerance=args.inverse_residual_tolerance,
+    )
+    return base_process, registered
+
+
 def _geometry_epe(
     h: int,
     w: int,
@@ -245,6 +271,9 @@ def train_one_epoch(
                 steps=args.geometry_steps,
             )
             estimated_process = _process_from_estimate(base_process, pred_rigid, pred_local)
+            estimated_process, training_observed = acquisition_pair(
+                base_process, estimated_process, y_h, pred_rigid, pred_local, args
+            )
             timesteps = base_process.sample_timesteps(
                 b,
                 boundary_probability=args.boundary_probability,
@@ -252,7 +281,7 @@ def train_one_epoch(
                 device=device,
             )
             x_t = observation_anchored_batch_state(
-                estimated_process, gt, y_h, timesteps
+                estimated_process, gt, training_observed, timesteps
             )
 
         pred_x0 = model_predict(model, x_t, timesteps, hr_msi)
@@ -295,7 +324,7 @@ def evaluate(model, geometry_model, test_loader, *, base_process, p0, srf, args,
 
     registered_lr = base_process.terminal_observation(gt)
     registered_pred = reconstruct_from_terminal_lr(
-        model, base_process, registered_lr, target_size=(h, w), hr_msi=hr_msi
+        model, base_process, registered_lr, target_size=(h, w), hr_msi=hr_msi, output_mode=getattr(args, "diffusion_output", "state")
     )
     registered_metrics = calc_metrics(registered_pred, gt, args.scale_ratio)
 
@@ -324,15 +353,22 @@ def evaluate(model, geometry_model, test_loader, *, base_process, p0, srf, args,
         )
         estimated_process = _process_from_estimate(base_process, pred_rigid, pred_local)
         epes.append(_geometry_epe(h, w, gt_phi, pred_rigid, pred_local))
+        estimated_process, estimated_observed = acquisition_pair(
+            base_process, estimated_process, y_h, pred_rigid, pred_local, args
+        )
+        oracle_rigid = torch.stack((gt_phi.dx, gt_phi.dy, gt_phi.theta_deg), dim=1)
+        oracle_process, oracle_observed = acquisition_pair(
+            base_process, true_process, y_h, oracle_rigid, gt_phi.local_field, args
+        )
 
         naive_pred = reconstruct_from_terminal_lr(
-            model, base_process, y_h, target_size=(h, w), hr_msi=hr_msi
+            model, base_process, y_h, target_size=(h, w), hr_msi=hr_msi, output_mode=getattr(args, "diffusion_output", "state")
         )
         oracle_pred = reconstruct_from_terminal_lr(
-            model, true_process, y_h, target_size=(h, w), hr_msi=hr_msi
+            model, oracle_process, oracle_observed, target_size=(h, w), hr_msi=hr_msi, output_mode=getattr(args, "diffusion_output", "state")
         )
         estimated_pred = reconstruct_from_terminal_lr(
-            model, estimated_process, y_h, target_size=(h, w), hr_msi=hr_msi
+            model, estimated_process, estimated_observed, target_size=(h, w), hr_msi=hr_msi, output_mode=getattr(args, "diffusion_output", "state")
         )
         meters["registered"].update(registered_metrics)
         meters["naive"].update(calc_metrics(naive_pred, gt, args.scale_ratio))
@@ -368,8 +404,8 @@ def print_eval(metrics, geom_epe: float, *, prefix: str):
     )
 
 
-def main():
-    args = parse_args()
+def main(args=None):
+    args = parse_args() if args is None else args
     if args.geometry_steps < 1:
         raise ValueError("--geometry_steps must be >=1")
     if args.eval_cases < 1:
@@ -380,7 +416,9 @@ def main():
         raise ValueError("--min_strength must lie in [0,1]")
 
     set_seed(args.seed)
-    device = get_device(args.device)
+    device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(f"CUDA requested but unavailable: {args.device}")
     cfg = TrainConfig(
         dataset=args.dataset,
         data_root=args.data_root,
@@ -428,7 +466,7 @@ def main():
     model = build_model(cfg, info, device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
-    run_name = args.save_name or f"{args.dataset}_estimated_deform_diffusion_k{args.geometry_steps}_local{args.max_local_px:g}_seed{args.seed}"
+    run_name = args.save_name or ("explicit_" if args.acquisition_strategy == "explicit_registration" else "") + f"{args.dataset}_estimated_deform_diffusion_k{args.geometry_steps}_local{args.max_local_px:g}_seed{args.seed}"
     ensure_dir(args.checkpoint_root)
     ensure_dir(args.log_root)
     best_path = os.path.join(args.checkpoint_root, run_name + ".pth")
@@ -450,7 +488,9 @@ def main():
             map_location=str(device),
             load_optimizer=False,
         )
-        print("Loaded Stage-2B oracle-adapted diffusion checkpoint:", args.init_checkpoint)
+        print("Loaded shared initialization checkpoint:", args.init_checkpoint)
+    print("Acquisition strategy:", args.acquisition_strategy)
+    print("Validation diffusion output:", args.diffusion_output)
 
     logger = CSVLogger(
         log_path,

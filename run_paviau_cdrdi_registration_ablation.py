@@ -12,8 +12,10 @@ Raw-MSI Direct checkpoint. The deformation-aware arm keeps the LR observation
 unaltered and embeds the geometry in the progressive physical acquisition
 operator, using the Stage-2D estimated-geometry-adapted diffusion checkpoint.
 
-All four conditions share each synthetic observation, HR-MSI, GT, case schedule,
-and a common valid evaluation mask. HPGC/GIGI is disabled.
+All conditions share each synthetic observation, HR-MSI, GT, case schedule,
+output mode and common valid evaluation mask. HPGC/GIGI is disabled.
+An optional independently trained explicit-adapted checkpoint adds two arms
+that isolate the acquisition strategy after matching the Stage-2D budget.
 """
 from __future__ import annotations
 
@@ -34,6 +36,8 @@ import train_innovation3_gigi as registered_pipeline
 import train_innovation3_gigi_cdrdi as pipeline
 from cdrdi_geometry import sample_synthetic_geometry
 from utils import set_seed
+from explicit_lr_registration import inverse_register_lr
+from tablex_protocol import validate_adapted_record
 
 
 METRICS = ("PSNR", "SAM", "SSIM", "ERGAS", "CC", "RMSE")
@@ -45,7 +49,7 @@ VARIANTS = (
 )
 
 
-def parse_args():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description="PaviaU CDRDI estimated/oracle x registration/deformation-aware ablation"
     )
@@ -98,7 +102,10 @@ def parse_args():
     p.add_argument("--inverse_residual_tolerance", type=float, default=0.10)
     p.add_argument("--overwrite_output", action="store_true")
     p.add_argument("--dry_run", action="store_true")
-    return p.parse_args()
+    p.add_argument("--explicit_adapted_checkpoint", default="",
+                   help="Separately trained explicit-registration predictor; adds both Adapted arms.")
+    p.add_argument("--diffusion_output", choices=("state", "terminal_correction"), default="state")
+    return p.parse_args(argv)
 
 
 def _read_record(path: Path):
@@ -214,7 +221,17 @@ def _validate_checkpoints(args):
         if actual is not None and not math.isclose(float(actual), float(expected), rel_tol=0, abs_tol=1e-8):
             raise ValueError(f"CDRDI geometry metadata mismatch: {key}={actual}, expected {expected}")
 
+    adapted_info = None
+    if args.explicit_adapted_checkpoint:
+        path = Path(args.explicit_adapted_checkpoint)
+        record = _read_record(path)
+        validate_adapted_record(record, est_d2, reference_sha256=_sha256(paths["estimated_diffusion"]),
+                                geometry_sha256=_sha256(paths["geometry"]), args=args)
+        adapted_info = {"path": str(path.resolve()), "sha256": _sha256(path),
+                        "epoch": record.get("epoch"), "extra": record.get("extra", {})}
+
     return {
+        "explicit_adapted": adapted_info,
         "geometry": {"path": str(paths["geometry"].resolve()), "sha256": _sha256(paths["geometry"]),
                      "epoch": geo.get("epoch"), "best_metric": geo.get("best_metric"), "extra": gx},
         "estimated_diffusion": {"path": str(paths["estimated_diffusion"].resolve()),
@@ -256,107 +273,6 @@ def _make_generator(device: torch.device, seed: int):
         generator = torch.Generator(device=device.type)
     generator.manual_seed(int(seed))
     return generator
-
-
-def _grid_from_xy(x: torch.Tensor, y: torch.Tensor, height: int, width: int):
-    gx = 2.0 * x / max(width - 1, 1) - 1.0
-    gy = 2.0 * y / max(height - 1, 1) - 1.0
-    return torch.stack((gx, gy), dim=-1)
-
-
-def inverse_register_lr(
-    observed_lr: torch.Tensor,
-    rigid_hr: torch.Tensor,
-    local_hr: torch.Tensor,
-    *,
-    scale_ratio: int,
-    iterations: int,
-    tolerance: float,
-    valid_margin_lr: int,
-    residual_tolerance: float,
-):
-    """Resample observed LR-HSI into the reference MSI grid using phi^{-1}.
-
-    Geometry is converted from HR pixels to LR pixels. The inverse map solves
-    p + u(p) = R^{-1}(q-c-d)+c by fixed-point iteration. This is explicit
-    post-acquisition registration; it is intentionally distinct from the
-    deformation-aware acquisition operator used by the proposed method.
-    """
-    if observed_lr.ndim != 4 or rigid_hr.ndim != 2 or rigid_hr.shape[1] != 3:
-        raise ValueError("Invalid observed LR-HSI or rigid geometry shape")
-    b, _, h, w = observed_lr.shape
-    # Area-averaged LR pixel i is centered at HR coordinate
-    # scale_ratio*i + (scale_ratio-1)/2. align_corners=False uses exactly
-    # this half-pixel center mapping when downscaling by an integer factor.
-    local_lr = F.interpolate(
-        local_hr, size=(h, w), mode="bilinear", align_corners=False
-    ) / float(scale_ratio)
-    dx = rigid_hr[:, 0] / float(scale_ratio)
-    dy = rigid_hr[:, 1] / float(scale_ratio)
-    angle = rigid_hr[:, 2] * (math.pi / 180.0)
-    cos_a = torch.cos(angle).view(b, 1, 1)
-    sin_a = torch.sin(angle).view(b, 1, 1)
-
-    yy, xx = torch.meshgrid(
-        torch.arange(h, device=observed_lr.device, dtype=observed_lr.dtype),
-        torch.arange(w, device=observed_lr.device, dtype=observed_lr.dtype),
-        indexing="ij",
-    )
-    qx = xx.unsqueeze(0).expand(b, -1, -1)
-    qy = yy.unsqueeze(0).expand(b, -1, -1)
-    cx, cy = (w - 1.0) / 2.0, (h - 1.0) / 2.0
-
-    qx0 = qx - cx - dx.view(b, 1, 1)
-    qy0 = qy - cy - dy.view(b, 1, 1)
-    rx = cos_a * qx0 + sin_a * qy0 + cx
-    ry = -sin_a * qx0 + cos_a * qy0 + cy
-
-    px, py = rx.clone(), ry.clone()
-    last_delta = float("inf")
-    iterations_used = 0
-    for iteration in range(int(iterations)):
-        iterations_used = iteration + 1
-        grid = _grid_from_xy(px, py, h, w)
-        sampled_local = F.grid_sample(
-            local_lr, grid, mode="bilinear", padding_mode="border", align_corners=True
-        )
-        next_px = rx - sampled_local[:, 0]
-        next_py = ry - sampled_local[:, 1]
-        last_delta = float(torch.maximum(
-            (next_px - px).abs().amax(), (next_py - py).abs().amax()
-        ).item())
-        px, py = next_px, next_py
-        if last_delta <= tolerance:
-            break
-
-    inverse_grid = _grid_from_xy(px, py, h, w)
-    sampled_local = F.grid_sample(
-        local_lr, inverse_grid, mode="bilinear", padding_mode="border", align_corners=True
-    )
-    ux = px + sampled_local[:, 0] - cx
-    uy = py + sampled_local[:, 1] - cy
-    phi_x = cos_a * ux - sin_a * uy + cx + dx.view(b, 1, 1)
-    phi_y = sin_a * ux + cos_a * uy + cy + dy.view(b, 1, 1)
-    inverse_residual = torch.sqrt((phi_x - qx).square() + (phi_y - qy).square())
-
-    margin = int(valid_margin_lr)
-    valid = (
-        (px >= margin) & (px <= (w - 1 - margin)) &
-        (py >= margin) & (py <= (h - 1 - margin)) &
-        (inverse_residual <= float(residual_tolerance))
-    )
-    registered_lr = F.grid_sample(
-        observed_lr, inverse_grid, mode="bilinear",
-        padding_mode="border", align_corners=True
-    )
-    diagnostics = {
-        "inverse_iterations_used": int(iterations_used),
-        "inverse_fixed_point_last_delta_px": last_delta,
-        "inverse_residual_mean_lr_px": float(inverse_residual.mean().item()),
-        "inverse_residual_p95_lr_px": float(torch.quantile(inverse_residual.flatten(), 0.95).item()),
-        "valid_lr_fraction": float(valid.float().mean().item()),
-    }
-    return registered_lr, valid.unsqueeze(1), diagnostics
 
 
 def _masked_metrics(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, scale: int):
@@ -463,20 +379,35 @@ def run(args):
         args, info, device, checkpoint_info
     )
     registered_diffusion_model.eval().requires_grad_(False)
+    adapted_model = None
+    variants = list(VARIANTS)
+    if args.explicit_adapted_checkpoint:
+        from main import build_model
+        from utils import load_checkpoint
+        adapted_model = build_model(cfg, info, device)
+        load_checkpoint(adapted_model, args.explicit_adapted_checkpoint,
+                        map_location=str(device), load_optimizer=False)
+        adapted_model.eval().requires_grad_(False)
+        variants += ["Estimated + Explicit Registration + Adapted", "Oracle + Explicit Registration + Adapted"]
 
     print("=" * 100)
     print("PAVIAU CDRDI REGISTRATION / DEFORMATION-AWARE ABLATION")
     print("Unregistered synthetic observations; HPGC/GIGI disabled")
     print("Explicit registration: inverse-resample LR-HSI, then registered Raw-MSI Direct fusion")
     print("Deformation-aware: preserve LR-HSI and use A_{t,phi}=D_t o W_phi")
-    print("Geometry source: CDRDI K=9 estimate or synthetic oracle")
+    print(f"Geometry source: CDRDI K={args.geometry_steps} estimate or synthetic oracle")
     print("Registered checkpoint:", args.registered_checkpoint)
     print("Estimated-geometry D2 checkpoint:", args.diffusion_checkpoint)
     print("CDRDI checkpoint:", args.geometry_checkpoint)
+    print("Diffusion output (all arms):", args.diffusion_output)
+    if adapted_model is not None:
+        print("Explicit-adapted checkpoint:", args.explicit_adapted_checkpoint)
     print("=" * 100)
 
     output = Path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
+    if adapted_model is None:
+        (output / "contrasts.csv").unlink(missing_ok=True)
     case_path = output / "cases.jsonl"
     patch_rows: List[Dict[str, object]] = []
     case_rows: List[Dict[str, object]] = []
@@ -492,7 +423,7 @@ def run(args):
                 raise ValueError("Evaluation requires batch_size=1 and one test patch per loader item")
             height, width = gt.shape[-2:]
             generator = _make_generator(device, args.seed + 70000)
-            per_patch = {name: [] for name in VARIANTS}
+            per_patch = {name: [] for name in variants}
 
             for case_index in range(args.cases):
                 gt_phi = sample_synthetic_geometry(
@@ -542,11 +473,11 @@ def run(args):
                 # A1/B1: explicit post-acquisition LR-HSI registration, then registered fusion.
                 est_reg_pred = registered_pipeline.reconstruct_from_terminal_lr(
                     registered_diffusion_model, base_process, est_registered_lr,
-                    target_size=(height, width), hr_msi=hr_msi,
+                    target_size=(height, width), hr_msi=hr_msi, output_mode=args.diffusion_output,
                 )
                 oracle_reg_pred = registered_pipeline.reconstruct_from_terminal_lr(
                     registered_diffusion_model, base_process, oracle_registered_lr,
-                    target_size=(height, width), hr_msi=hr_msi,
+                    target_size=(height, width), hr_msi=hr_msi, output_mode=args.diffusion_output,
                 )
 
                 # A2/B2: no explicit warp of the observed LR-HSI; geometry is
@@ -557,11 +488,11 @@ def run(args):
                 oracle_process = pipeline._process_from_geometry(base_process, gt_phi)
                 est_dwa_pred = pipeline.reconstruct_from_terminal_lr(
                     estimated_diffusion_model, est_process, observed,
-                    target_size=(height, width), hr_msi=hr_msi,
+                    target_size=(height, width), hr_msi=hr_msi, output_mode=args.diffusion_output,
                 )
                 oracle_dwa_pred = pipeline.reconstruct_from_terminal_lr(
                     estimated_diffusion_model, oracle_process, observed,
-                    target_size=(height, width), hr_msi=hr_msi,
+                    target_size=(height, width), hr_msi=hr_msi, output_mode=args.diffusion_output,
                 )
 
                 predictions = {
@@ -570,6 +501,13 @@ def run(args):
                     VARIANTS[2]: est_dwa_pred,
                     VARIANTS[3]: oracle_dwa_pred,
                 }
+                if adapted_model is not None:
+                    for name, registered_lr in zip(variants[4:], (est_registered_lr, oracle_registered_lr)):
+                        predictions[name] = pipeline.reconstruct_from_terminal_lr(
+                            adapted_model, base_process, registered_lr,
+                            target_size=(height, width), hr_msi=hr_msi,
+                            output_mode=args.diffusion_output,
+                        )
                 geometry_epe = pipeline._geometry_epe(
                     height, width, gt_phi, pred_rigid, pred_local
                 )
@@ -582,6 +520,7 @@ def run(args):
                         "sample": sample_index + 1,
                         "case": case_index + 1,
                         "variant": name,
+                        "diffusion_output": args.diffusion_output,
                         **metrics,
                         "valid_hr_fraction": valid_fraction,
                         "observed_sha256": observed_hash,
@@ -605,8 +544,10 @@ def run(args):
                     f"ORACLE_DWA_PSNR={case_metrics[VARIANTS[3]]['PSNR']:.4f}",
                     flush=True,
                 )
+                if adapted_model is not None:
+                    print(f"  EXPLICIT_ADAPTED_ORACLE_PSNR={case_metrics[variants[5]]['PSNR']:.4f}", flush=True)
 
-            for name in VARIANTS:
+            for name in variants:
                 patch_rows.append({
                     "sample": sample_index + 1,
                     "variant": name,
@@ -617,28 +558,55 @@ def run(args):
         raise RuntimeError("No PaviaU test patches were evaluated")
 
     summary = []
-    for name in VARIANTS:
+    for name in variants:
         rows = [r for r in patch_rows if r["variant"] == name]
-        summary.append({"Variant": name, **_mean_metrics([
+        summary.append({"Variant": name,
+                        "Geometry": "Oracle" if name.startswith("Oracle") else "Estimated",
+                        "Strategy": "Explicit registration" if "Explicit Registration" in name else "Deformation-aware",
+                        "Predictor": "Adapted" if "Adapted" in name or "Deformation-aware" in name else "Registered",
+                        "diffusion_output": args.diffusion_output, **_mean_metrics([
             {key: float(r[key]) for key in METRICS} for r in rows
         ])})
 
     _write_csv(output / "summary.csv", [
-        {"Variant": r["Variant"], "PSNR": r["PSNR"], "SAM": r["SAM"]}
+        {key: r[key] for key in ("Variant", "Geometry", "Strategy", "Predictor", "PSNR", "SAM", "diffusion_output")}
         for r in summary
     ])
     _write_csv(output / "summary_extended.csv", summary)
     _write_csv(output / "per_patch.csv", patch_rows)
     _write_csv(output / "per_case.csv", case_rows)
+    if adapted_model is not None:
+        by_name = {row["Variant"]: row for row in summary}
+        contrasts = []
+        for source in ("Estimated", "Oracle"):
+            explicit_registered = by_name[f"{source} + Explicit Registration"]
+            explicit_adapted = by_name[f"{source} + Explicit Registration + Adapted"]
+            deform_adapted = by_name[f"{source} + Deformation-aware"]
+            contrasts.append({
+                "Geometry": source,
+                "Explicit_Registered_PSNR": explicit_registered["PSNR"],
+                "Explicit_Adapted_PSNR": explicit_adapted["PSNR"],
+                "DeformationAware_Adapted_PSNR": deform_adapted["PSNR"],
+                "Adaptation_gain_dB": explicit_adapted["PSNR"] - explicit_registered["PSNR"],
+                "Strategy_gain_dB": deform_adapted["PSNR"] - explicit_adapted["PSNR"],
+                "Total_gain_dB": deform_adapted["PSNR"] - explicit_registered["PSNR"],
+                "diffusion_output": args.diffusion_output,
+            })
+        _write_csv(output / "contrasts.csv", contrasts)
 
     manifest = {
-        "protocol_id": "PaviaU-CDRDI-registration-vs-deformation-aware-v1",
+        "protocol_id": "PaviaU-CDRDI-registration-vs-deformation-aware-v2",
+        "diffusion_output": args.diffusion_output,
+        "variants": variants,
+        "explicit_adapted": checkpoint_info["explicit_adapted"],
+        "checkpoint_selection_note": "Reference Stage-2D and explicit adaptation use the reference validation output mode; final output mode is applied uniformly to every arm.",
         "dataset": "PaviaU",
         "scale_ratio": args.scale_ratio,
         "registration": "synthetic unregistered acquisitions",
         "hpgc_refiner": False,
         "factorial_design": {
             "geometry_source": ["CDRDI-estimated", "synthetic-oracle"],
+            "predictor_adaptation": ["registered baseline", "strategy-specific Stage-2D adaptation"],
             "fusion_strategy": ["explicit-LR-HSI-registration", "deformation-aware-physical-operator"],
         },
         "explicit_registration": {
@@ -655,7 +623,7 @@ def run(args):
             "diffusion_checkpoint": args.diffusion_checkpoint,
         },
         "same_synthetic_observation_per_case": True,
-        "same_valid_evaluation_mask_for_all_four_conditions": True,
+        "same_valid_evaluation_mask_for_all_conditions": True,
         "valid_mask": "intersection of estimated/oracle inverse-map support, excluding configured LR boundary margin",
         "case_schedule": "sample_synthetic_geometry with seed reset to seed+70000 per test patch",
         "aggregation": "mean over cases within each patch, then equal-weight mean over test patches",
@@ -679,6 +647,8 @@ def run(args):
     print("Extended CSV:", output / "summary_extended.csv")
     print("Per-patch CSV:", output / "per_patch.csv")
     print("Per-case CSV:", output / "per_case.csv")
+    if adapted_model is not None:
+        print("Paired adaptation/strategy gains:", output / "contrasts.csv")
     print("Case details:", case_path)
     print("Manifest:", output / "manifest.json")
 
@@ -699,6 +669,8 @@ def main():
             "estimated_diffusion_checkpoint": info["estimated_diffusion"]["path"],
             "registered_checkpoint": info["registered_diffusion"]["path"],
             "registered_baseline_type": info["registered_baseline_type"],
+            "explicit_adapted_checkpoint": info["explicit_adapted"],
+            "diffusion_output": args.diffusion_output,
             "output_dir": args.output_dir,
         }, ensure_ascii=False, indent=2))
         print("DRY_RUN_OK: checkpoints and metadata validated; data/models not loaded.")

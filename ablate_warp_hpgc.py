@@ -22,6 +22,10 @@ METRICS = ("PSNR", "SAM", "ERGAS", "SSIM", "CC", "RMSE")
 
 
 def _add_arguments(parser):
+    parser.add_argument("--diffusion_outputs", "--diffusion_output", nargs="+",
+        choices=("state", "terminal_correction"), default=["state", "terminal_correction"])
+    parser.add_argument("--residual_refiner_checkpoint", default="",
+        help="Optional mixed matched Residual control; currently terminal_correction only")
     parser.add_argument("--state_refiner_checkpoint",
         default="./checkpoints/innovation3_gigi_cdrdi/PaviaU_innovation3_gigi_cdrdi_full_k9_150ep.pth")
     parser.add_argument("--terminal_refiner_checkpoint",
@@ -41,20 +45,35 @@ def parse_args(argv=None):
         raise ValueError("Use --state_refiner_checkpoint and --terminal_refiner_checkpoint separately")
     if args.variant != "full":
         raise ValueError("The HPGC off/on ablation requires --variant full")
+    if len(set(args.diffusion_outputs)) != len(args.diffusion_outputs):
+        raise ValueError("diffusion_outputs must be distinct")
+    if args.residual_refiner_checkpoint and args.diffusion_outputs != ["terminal_correction"]:
+        raise ValueError("Residual control currently requires --diffusion_output terminal_correction")
     return args
+
+
+def refiner_roles(args):
+    roles = [(mode, "state_refiner" if mode == "state" else "terminal_refiner", "full")
+             for mode in args.diffusion_outputs]
+    if args.residual_refiner_checkpoint:
+        roles.append(("terminal_correction", "residual_refiner", "residual"))
+    return roles
 
 
 def validate_refiner_records(args, records):
     """Reject mode swaps and recorded backbone/geometry changes between arms."""
     from compare_terminal_outputs import validate_comparison_checkpoints
     validate_comparison_checkpoints(args, records)
-    for mode, role in (("state", "state_refiner"), ("terminal_correction", "terminal_refiner")):
+    for mode, role, variant in refiner_roles(args):
         extra = records[role].get("extra", {})
+        if role == "residual_refiner" and extra.get("matched_full_checkpoint_sha256"):
+            if extra["matched_full_checkpoint_sha256"] != records["terminal_refiner"]["sha256"]:
+                raise ValueError("Residual control was budget-matched to a different mixed Full checkpoint")
         actual_mode = extra.get("diffusion_output", "state")
         if actual_mode != mode:
             raise ValueError(f"{role} diffusion_output={actual_mode!r}; expected {mode!r}. Use separately matched trained weights.")
-        if extra.get("variant", "full") != "full":
-            raise ValueError(f"{role} is not a full HPGC refiner")
+        if extra.get("variant", "full") != variant:
+            raise ValueError(f"{role} expected refiner variant={variant}")
         for key, expected in (("geometry_checkpoint", args.geometry_checkpoint),
                               ("diffusion_checkpoint", args.diffusion_checkpoint)):
             recorded = extra.get(key)
@@ -79,38 +98,63 @@ def build_endpoint_builder(args, info, device):
     from innovation1 import terminal_residual_correction
     projector = pipeline._build_projector(args, info, device)
     refiners = {}
-    for mode, path in (("state", args.state_refiner_checkpoint),
-                       ("terminal_correction", args.terminal_refiner_checkpoint)):
+    paths = {"state_refiner": args.state_refiner_checkpoint, "terminal_refiner": args.terminal_refiner_checkpoint,
+             "residual_refiner": args.residual_refiner_checkpoint}
+    counts = {}
+    reports = {}
+    for mode, role, variant in refiner_roles(args):
         model_args = copy(args)
         model_args.diffusion_output = mode
+        model_args.variant = variant
         model = pipeline._build_refiner(model_args, info, device)
-        pipeline._load_training_checkpoint(model, path, device)
+        pipeline._load_training_checkpoint(model, paths[role], device)
         model.eval().requires_grad_(False)
-        refiners[mode] = model
+        refiners[role] = model
+        counts[role] = sum(p.numel() for p in model.parameters())
+        if variant == "residual":
+            reports[role] = model.parameter_report()
+    if args.residual_refiner_checkpoint:
+        relative = abs(counts["residual_refiner"] - counts["terminal_refiner"]) / counts["terminal_refiner"]
+        if relative > 0.001:
+            raise ValueError("Residual and Full HPGC parameter counts differ by more than 0.1%")
 
     def build(pair, msi, observed, acquisition):
         corrected, _ = terminal_residual_correction(
             pair["state_x0"], pair["last_prediction"], pair["terminal_state"], acquisition)
         heterogeneity = pipeline.ranked_msi_heterogeneity(msi)
         results = {}
-        for mode, base in (("state", pair["state_x0"]), ("terminal_correction", corrected)):
+        for mode in args.diffusion_outputs:
+            base = pair["state_x0"] if mode == "state" else corrected
             results[mode + "_without_hpgc"] = base
             # Recompute for EACH base: the correction changes the observation
             # residual and its tangent projection. Never reuse state R_phy.
             residual = pipeline._physical_residual(acquisition, projector, observed, base)
-            results[mode + "_with_hpgc"] = refiners[mode](base, msi, residual, heterogeneity)
+            if args.residual_refiner_checkpoint:
+                results[mode + "_with_residual"] = refiners["residual_refiner"](base, msi, residual, heterogeneity)
+            role = "state_refiner" if mode == "state" else "terminal_refiner"
+            results[mode + "_with_hpgc"] = refiners[role](base, msi, residual, heterogeneity)
         return results
 
+    build.parameter_counts = {}
+    for mode in args.diffusion_outputs:
+        build.parameter_counts[mode + "_without_hpgc"] = 0
+        build.parameter_counts[mode + "_with_hpgc"] = counts["state_refiner" if mode == "state" else "terminal_refiner"]
+        if args.residual_refiner_checkpoint:
+            build.parameter_counts[mode + "_with_residual"] = counts["residual_refiner"]
+    build.parameter_reports = reports
     return build
 
 
-def write_reports(output, summary, rows):
+def write_reports(output, summary, rows, parameter_counts=None):
     compact = []
     for row in summary:
-        mode, enabled = OUTPUTS[row["output"]]
+        is_residual = row["output"] == "terminal_correction_with_residual"
+        mode, enabled = ("terminal_correction", False) if is_residual else OUTPUTS[row["output"]]
         group = [r for r in rows if r["output"] == row["output"]]
         compact.append({
             "Condition": "warp", "Diffusion_output": mode, "HPGC": "on" if enabled else "off",
+            "Refiner": "Residual Refiner (matched)" if is_residual else ("HPGC-Refiner" if enabled else "None"),
+            "Params_refiner": (parameter_counts or {}).get(row["output"]),
             **{metric: row["full_" + metric] for metric in METRICS},
             "E_H": row["E_H"], "E_M": row["E_M"],
             "ROI_PSNR": row["PSNR"], "ROI_SAM": row["SAM"], "ROI_ERGAS": row["ERGAS"],
@@ -122,7 +166,7 @@ def write_reports(output, summary, rows):
     indexed = {(r["sample"], r["case"], r["output"]): r for r in rows}
     paired = []
     for sample, case in dict.fromkeys((r["sample"], r["case"]) for r in rows):
-        for mode in ("state", "terminal_correction"):
+        for mode in dict.fromkeys(OUTPUTS[r["output"]][0] for r in summary if r["output"] in OUTPUTS):
             before = indexed[sample, case, mode + "_without_hpgc"]
             after = indexed[sample, case, mode + "_with_hpgc"]
             paired.append({"sample": sample, "case": case, "Diffusion_output": mode,
@@ -133,16 +177,26 @@ def write_reports(output, summary, rows):
                 "E_M_change": after["E_M"] - before["E_M"]})
     endpoint.write_csv(output / "paired_hpgc_changes.csv", paired)
     gains = []
-    for mode in ("state", "terminal_correction"):
+    for mode in dict.fromkeys(r["Diffusion_output"] for r in paired):
         group = [r for r in paired if r["Diffusion_output"] == mode]
         gains.append({"Diffusion_output": mode, "Observations": len(group),
             **{key: mean(r[key] for r in group) for key in ("PSNR_gain_dB", "SAM_reduction_deg", "ERGAS_reduction", "E_H_change", "E_M_change")},
             "PSNR_improved_fraction": mean(r["PSNR_gain_dB"] > 0 for r in group),
             "SAM_improved_fraction": mean(r["SAM_reduction_deg"] > 0 for r in group)})
     endpoint.write_csv(output / "hpgc_gains.csv", gains)
+    if any(r["output"] == "terminal_correction_with_residual" for r in summary):
+        residual_contrasts = []
+        for sample, case in dict.fromkeys((r["sample"], r["case"]) for r in rows):
+            cnn = indexed[sample, case, "terminal_correction_with_residual"]
+            hpgc = indexed[sample, case, "terminal_correction_with_hpgc"]
+            residual_contrasts.append({"sample": sample, "case": case,
+                "HPGC_minus_Residual_PSNR_dB": hpgc["full_PSNR"] - cnn["full_PSNR"],
+                "Residual_minus_HPGC_SAM_deg": cnn["full_SAM"] - hpgc["full_SAM"],
+                "Residual_minus_HPGC_ERGAS": cnn["full_ERGAS"] - hpgc["full_ERGAS"]})
+        endpoint.write_csv(output / "paired_hpgc_vs_residual.csv", residual_contrasts)
     print("\n=== WARP HPGC OFF/ON ABLATION ===", flush=True)
     for row in compact:
-        print(f"{row['Diffusion_output']:<20} HPGC={row['HPGC']:<3} PSNR={row['PSNR']:.6f} "
+        print(f"{row['Diffusion_output']:<20} {row['Refiner']:<28} PSNR={row['PSNR']:.6f} "
               f"SAM={row['SAM']:.6f} ERGAS={row['ERGAS']:.6f}", flush=True)
     print("COMPARISON_CSV", (output / "comparison.csv").resolve(), flush=True)
 
@@ -167,11 +221,13 @@ def main(argv=None):
         output.mkdir(parents=True, exist_ok=True)
         endpoint.write_json(output / "oracle_controls.json", controls)
         return
+    all_paths = {"state_refiner": args.state_refiner_checkpoint, "terminal_refiner": args.terminal_refiner_checkpoint,
+                 "residual_refiner": args.residual_refiner_checkpoint}
     paths = {"geometry": args.geometry_checkpoint, "diffusion": args.diffusion_checkpoint,
-             "state_refiner": args.state_refiner_checkpoint, "terminal_refiner": args.terminal_refiner_checkpoint}
+             **{role: all_paths[role] for _, role, _ in refiner_roles(args)}}
     for role, path in paths.items():
         if not Path(path).is_file():
-            raise FileNotFoundError(f"Missing {role}: {path}; both mode-matched mixed-training refiners are required")
+            raise FileNotFoundError(f"Missing selected {role}: {path}; use its mode-matched mixed-training checkpoint")
     records = {role: endpoint.checkpoint_record(path, args.dataset) for role, path in paths.items()}
     validate_refiner_records(args, records)
     pipeline.set_seed(args.seed)
@@ -194,7 +250,8 @@ def main(argv=None):
     manifest = {"complete": False, "protocol": "warp-hpgc-output-ablation-v1", "args": vars(args),
         "checkpoints": records, "source_commit": source_commit, "torch_version": str(torch.__version__),
         "srf_sha256": endpoint.tensor_hash(srf), "test_protocol": str(info.get("protocol", "")),
-        "full_test_samples": len(loader.dataset), "outputs": OUTPUTS,
+        "full_test_samples": len(loader.dataset), "outputs": list(builder.parameter_counts),
+        "refiner_parameters": builder.parameter_counts, "parameter_match": builder.parameter_reports,
         "paired": "One common reverse trajectory and estimated geometry per observation; mode-matched frozen refiners; no GT to endpoint builder",
         "sampling": "Shared diagnose_diffusion_endpoint sampler; legacy seed+70000 per patch or explicit main_table multiseed protocol",
         "scoring": "full_* are full-frame repository metrics; ROI and un-clipped E_H/E_M share endpoint-independent masks",
@@ -216,7 +273,7 @@ def main(argv=None):
         for key in list(row):
             if key.startswith("full_") or key in numeric:
                 row[key] = float(row[key])
-    write_reports(output, summary, rows)
+    write_reports(output, summary, rows, builder.parameter_counts)
     manifest.update(complete=True, summary=summary)
     endpoint.write_json(output / "manifest.json", manifest)
 

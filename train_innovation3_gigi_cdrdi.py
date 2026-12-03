@@ -270,6 +270,13 @@ def _checkpoint_sensor_preflight(path, *, expected_msi_bands, role):
                 )
 
 
+def _experiment_device(name):
+    device = torch.device(name)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(f"CUDA requested but unavailable: {name}")
+    return device
+
+
 def _config(args) -> TrainConfig:
     return TrainConfig(
         dataset=args.dataset,
@@ -898,7 +905,7 @@ def train(args):
         raise ValueError("--eval_cases must be >=1")
 
     set_seed(args.seed)
-    device = get_device(args.device)
+    device = _experiment_device(args.device)
     cfg = _config(args)
     train_loader, val_loader, test_loader, info = build_train_val_test_loaders(cfg)
     base_process = build_progressive_process(cfg)
@@ -1157,7 +1164,7 @@ def test(args):
     if args.eval_cases < 1:
         raise ValueError("--eval_cases must be >=1")
     set_seed(args.seed)
-    device = get_device(args.device)
+    device = _experiment_device(args.device)
     cfg = _config(args)
     _, test_loader, info = build_loaders(cfg)
     base_process = build_progressive_process(cfg)

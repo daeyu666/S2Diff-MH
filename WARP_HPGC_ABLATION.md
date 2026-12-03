@@ -66,3 +66,5 @@ PSNR gain / SAM reduction / ERGAS reduction 为正表示 HPGC 改善；E_H_chang
 `state` 内的 on/off、`terminal_correction` 内的 on/off 分别衡量该模式加入已训练 HPGC 的收益。两种完整模型之间同时改变基础输出和匹配的 refiner 权重，因此不能把其差值全部归因为终端校正；终端校正本身由之前的无 HPGC 三输出对照单独验证。
 
 普通生产推理、Registered 消融及 `compare_terminal_outputs.py` 均保持原行为。
+
+新增：可用 `--diffusion_output terminal_correction` 只选择该输出，不再要求 state 权重。另传入 `--residual_refiner_checkpoint` 可增加普通同参数量 Residual 的第三行；训练与测试命令见 [MIXED_RESIDUAL_MATCHED.md](MIXED_RESIDUAL_MATCHED.md)。原来的双模式四行命令保持有效。

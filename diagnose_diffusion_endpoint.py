@@ -17,7 +17,7 @@ from pathlib import Path
 from statistics import mean
 
 
-def parse_args(argv=None, *, defaults=None, description=None):
+def parse_args(argv=None, *, defaults=None, description=None, configure_parser=None):
     p = argparse.ArgumentParser(description=description or __doc__)
     p.add_argument("--dataset", choices=["PaviaU"], default="PaviaU")
     p.add_argument("--data_root", default="./data/raw")
@@ -54,6 +54,8 @@ def parse_args(argv=None, *, defaults=None, description=None):
     p.set_defaults(stage="test", batch_size=1, num_workers=0)
     if defaults:
         p.set_defaults(**defaults)
+    if configure_parser is not None:
+        configure_parser(p)
     args = p.parse_args(argv)
     if args.cases is None:
         args.cases = 10 if args.protocol == "main_table" else 3
@@ -273,8 +275,9 @@ def endpoint_metrics(prediction, gt, observed, msi, acquisition, srf, hr_mask, l
             **{"full_" + k: v for k, v in calc_metrics(prediction, gt, scale_ratio).items()}}
 
 
-def run_diagnostic(args, test_set, process, diffusion, estimate, srf, device, refiner=None, refine=None):
-    """Injectable runner: estimate sees observations only; refine sees original state only."""
+def run_diagnostic(args, test_set, process, diffusion, estimate, srf, device, refiner=None, refine=None,
+                   *, endpoint_builder=None):
+    """Observation-only geometry/endpoint hooks; legacy refine sees original state only."""
     import numpy as np
     import torch
     import train_innovation3_gigi_cdrdi as pipeline
@@ -282,6 +285,8 @@ def run_diagnostic(args, test_set, process, diffusion, estimate, srf, device, re
     compare_three = getattr(args, "compare_terminal_outputs", False)
     if compare_three and (refiner is not None or refine is not None or args.refiner_checkpoint):
         raise ValueError("Three-output comparison is diffusion-only: do not supply an HPGC refiner")
+    if endpoint_builder is not None and (compare_three or refiner is not None or refine is not None):
+        raise ValueError("Custom endpoint builder cannot be combined with the legacy refiner or three-output runner")
     output = Path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
     count = min(len(test_set), args.max_samples) if args.max_samples else len(test_set)
@@ -354,6 +359,12 @@ def run_diagnostic(args, test_set, process, diffusion, estimate, srf, device, re
                         endpoints["corrected_x0"] = corrected
                     if refiner is not None:
                         endpoints["state_x0_refined"] = refine(pair["state_x0"], msi, observed, acquisition)
+                    if endpoint_builder is not None:
+                        # Observation-only post-trajectory evaluation: no GT or
+                        # true geometry is passed to the experiment callback.
+                        endpoints = endpoint_builder(pair, msi, observed, acquisition)
+                        if not isinstance(endpoints, dict) or not endpoints:
+                            raise ValueError("Endpoint builder must return a nonempty dictionary")
                 stem = f"{condition}/sample{sample+1:04d}_case{case+1:03d}"
                 archive = output / (stem + ".npz")
                 archive.parent.mkdir(parents=True, exist_ok=True)

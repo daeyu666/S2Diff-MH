@@ -22,6 +22,8 @@ METRICS = ("PSNR", "SAM", "ERGAS", "SSIM", "CC", "RMSE")
 
 
 def _add_arguments(parser):
+    parser.add_argument("--rescore_only", action="store_true",
+        help="Add SAM_HIGH/SAM_LOW from completed saved NPZs; no inference or checkpoint loading")
     parser.add_argument("--diffusion_outputs", "--diffusion_output", nargs="+",
         choices=("state", "terminal_correction"), default=["state", "terminal_correction"])
     parser.add_argument("--residual_refiner_checkpoint", default="",
@@ -156,6 +158,7 @@ def write_reports(output, summary, rows, parameter_counts=None):
             "Refiner": "Residual Refiner (matched)" if is_residual else ("HPGC-Refiner" if enabled else "None"),
             "Params_refiner": (parameter_counts or {}).get(row["output"]),
             **{metric: row["full_" + metric] for metric in METRICS},
+            "SAM_HIGH": row["SAM_HIGH"], "SAM_LOW": row["SAM_LOW"],
             "E_H": row["E_H"], "E_M": row["E_M"],
             "ROI_PSNR": row["PSNR"], "ROI_SAM": row["SAM"], "ROI_ERGAS": row["ERGAS"],
             "Patches": row["patches"], "Cases_per_patch": row["cases_per_patch"],
@@ -172,6 +175,8 @@ def write_reports(output, summary, rows, parameter_counts=None):
             paired.append({"sample": sample, "case": case, "Diffusion_output": mode,
                 "PSNR_gain_dB": after["full_PSNR"] - before["full_PSNR"],
                 "SAM_reduction_deg": before["full_SAM"] - after["full_SAM"],
+                "SAM_HIGH_reduction_deg": before["SAM_HIGH"] - after["SAM_HIGH"],
+                "SAM_LOW_reduction_deg": before["SAM_LOW"] - after["SAM_LOW"],
                 "ERGAS_reduction": before["full_ERGAS"] - after["full_ERGAS"],
                 "E_H_change": after["E_H"] - before["E_H"],
                 "E_M_change": after["E_M"] - before["E_M"]})
@@ -180,7 +185,7 @@ def write_reports(output, summary, rows, parameter_counts=None):
     for mode in dict.fromkeys(r["Diffusion_output"] for r in paired):
         group = [r for r in paired if r["Diffusion_output"] == mode]
         gains.append({"Diffusion_output": mode, "Observations": len(group),
-            **{key: mean(r[key] for r in group) for key in ("PSNR_gain_dB", "SAM_reduction_deg", "ERGAS_reduction", "E_H_change", "E_M_change")},
+            **{key: mean(r[key] for r in group) for key in ("PSNR_gain_dB", "SAM_reduction_deg", "SAM_HIGH_reduction_deg", "SAM_LOW_reduction_deg", "ERGAS_reduction", "E_H_change", "E_M_change")},
             "PSNR_improved_fraction": mean(r["PSNR_gain_dB"] > 0 for r in group),
             "SAM_improved_fraction": mean(r["SAM_reduction_deg"] > 0 for r in group)})
     endpoint.write_csv(output / "hpgc_gains.csv", gains)
@@ -192,17 +197,91 @@ def write_reports(output, summary, rows, parameter_counts=None):
             residual_contrasts.append({"sample": sample, "case": case,
                 "HPGC_minus_Residual_PSNR_dB": hpgc["full_PSNR"] - cnn["full_PSNR"],
                 "Residual_minus_HPGC_SAM_deg": cnn["full_SAM"] - hpgc["full_SAM"],
+                "Residual_minus_HPGC_SAM_HIGH_deg": cnn["SAM_HIGH"] - hpgc["SAM_HIGH"],
+                "Residual_minus_HPGC_SAM_LOW_deg": cnn["SAM_LOW"] - hpgc["SAM_LOW"],
                 "Residual_minus_HPGC_ERGAS": cnn["full_ERGAS"] - hpgc["full_ERGAS"]})
         endpoint.write_csv(output / "paired_hpgc_vs_residual.csv", residual_contrasts)
     print("\n=== WARP HPGC OFF/ON ABLATION ===", flush=True)
     for row in compact:
         print(f"{row['Diffusion_output']:<20} {row['Refiner']:<28} PSNR={row['PSNR']:.6f} "
-              f"SAM={row['SAM']:.6f} ERGAS={row['ERGAS']:.6f}", flush=True)
+              f"SAM={row['SAM']:.6f} SAM_HIGH={row['SAM_HIGH']:.6f} SAM_LOW={row['SAM_LOW']:.6f} "
+              f"ERGAS={row['ERGAS']:.6f}", flush=True)
     print("COMPARISON_CSV", (output / "comparison.csv").resolve(), flush=True)
+
+
+def read_metric_rows(path):
+    import csv
+    with path.open(encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    numeric = set(METRICS) | {"PSNR", "SAM", "SAM_HIGH", "SAM_LOW", "ERGAS", "E_H", "E_M"}
+    for row in rows:
+        for key in list(row):
+            if key.startswith("full_") or key in numeric:
+                row[key] = float(row[key])
+    return rows
+
+
+def region_definition(fraction):
+    return {"fraction": fraction, "heterogeneity": "ranked_msi_heterogeneity(HR-MSI)",
+            "spatial_support": "existing HPGC _region_sam: remove one-pixel border; NOT the physical-overlap ROI",
+            "selection": "upper/lower quantile thresholds after finite spectral-angle/heterogeneity filtering; ties included",
+            "units": "degrees", "implementation": "train_innovation3_gigi_cdrdi._region_sam"}
+
+
+def rescore_regions(args):
+    """Read saved reconstructions only; never load or run learned models."""
+    import numpy as np
+    import torch
+    import train_innovation3_gigi_cdrdi as pipeline
+    output = Path(args.output_dir).resolve()
+    manifest = json.loads((output / "manifest.json").read_text())
+    if not manifest.get("complete") or manifest.get("protocol") != "warp-hpgc-output-ablation-v1":
+        raise ValueError("rescore_only requires a completed ablate_warp_hpgc run")
+    print(f"RESCORE_ONLY saved_protocol={manifest['args'].get('protocol', 'legacy')} "
+          f"region_fraction={args.region_fraction}; saved observations and output modes are reused", flush=True)
+    traces = json.loads((output / "traces.json").read_text())
+    summary = manifest["summary"]
+    names = [r["output"] for r in summary]
+    rows = read_metric_rows(output / "per_sample.csv")
+    indexed = {(r["condition"], int(r["sample"]), int(r["case"]), r["output"]): r for r in rows}
+    expected = {(t["condition"], int(t["sample"]), int(t["case"]), name) for t in traces for name in names}
+    if not traces or len(indexed) != len(rows) or set(indexed) != expected:
+        raise ValueError("Saved per-sample coverage differs from completed trace/summary")
+    device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA unavailable; pass --device cpu for archive rescoring")
+    with torch.no_grad():
+        for trace in traces:
+            archive = (output / trace["archive"]).resolve()
+            archive.relative_to(output)
+            with np.load(archive, allow_pickle=False) as saved:
+                gt = torch.from_numpy(saved["gt"].copy()).to(device)
+                msi = torch.from_numpy(saved["hr_msi"].copy()).to(device)
+                if endpoint.tensor_hash(gt) != trace["gt_sha256"] or endpoint.tensor_hash(msi) != trace["msi_sha256"]:
+                    raise ValueError("Saved GT/MSI hash mismatch; cannot rescore regions")
+                h = pipeline.ranked_msi_heterogeneity(msi)
+                for name in names:
+                    prediction = torch.from_numpy(saved[name].copy()).to(device)
+                    if prediction.shape != gt.shape or not torch.isfinite(prediction).all():
+                        raise ValueError(f"Invalid saved reconstruction: {archive}: {name}")
+                    high, low = pipeline._region_sam(prediction, gt, h, args.region_fraction)
+                    indexed[trace["condition"], int(trace["sample"]), int(trace["case"]), name].update(SAM_HIGH=high, SAM_LOW=low)
+            print(f"RESCORE_SAM_REGIONS sample={trace['sample']} case={trace['case']}", flush=True)
+    for row in summary:
+        selected = [r for r in rows if r["condition"] == row["condition"] and r["output"] == row["output"]]
+        row.update({key: mean(r[key] for r in selected) for key in ("SAM_HIGH", "SAM_LOW")})
+    endpoint.write_csv(output / "per_sample.csv", rows)
+    endpoint.write_csv(output / "summary.csv", summary)
+    write_reports(output, summary, rows, manifest.get("refiner_parameters"))
+    manifest.update(summary=summary, region_sam=region_definition(args.region_fraction), regions_rescored=True)
+    manifest["args"]["region_fraction"] = args.region_fraction
+    endpoint.write_json(output / "manifest.json", manifest)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.rescore_only and not args.dry_run:
+        return rescore_regions(args)
     print(json.dumps(vars(args), ensure_ascii=False, indent=2), flush=True)
     if args.dry_run:
         return
@@ -255,6 +334,7 @@ def main(argv=None):
         "paired": "One common reverse trajectory and estimated geometry per observation; mode-matched frozen refiners; no GT to endpoint builder",
         "sampling": "Shared diagnose_diffusion_endpoint sampler; legacy seed+70000 per patch or explicit main_table multiseed protocol",
         "scoring": "full_* are full-frame repository metrics; ROI and un-clipped E_H/E_M share endpoint-independent masks",
+        "region_sam": region_definition(args.region_fraction),
         "physical_residual": "Recomputed separately from each output before its own HPGC call",
         "predictor_calls_per_observation": args.diffusion_steps,
         "cross_mode_interpretation": "Within-mode on/off isolates adding its trained refiner; cross-mode full results change both base output and matched refiner weights",
@@ -265,14 +345,7 @@ def main(argv=None):
     with torch.no_grad():
         summary = endpoint.run_diagnostic(args, loader.dataset, process, diffusion, estimate, srf, device,
                                          endpoint_builder=builder)
-    with (output / "per_sample.csv").open(encoding="utf-8") as handle:
-        import csv
-        rows = list(csv.DictReader(handle))
-    numeric = set(METRICS) | {"PSNR", "SAM", "ERGAS", "E_H", "E_M"}
-    for row in rows:
-        for key in list(row):
-            if key.startswith("full_") or key in numeric:
-                row[key] = float(row[key])
+    rows = read_metric_rows(output / "per_sample.csv")
     write_reports(output, summary, rows, builder.parameter_counts)
     manifest.update(complete=True, summary=summary)
     endpoint.write_json(output / "manifest.json", manifest)

@@ -12,6 +12,7 @@ import torch
 
 import ablate_warp_hpgc as entry
 import diagnose_diffusion_endpoint as endpoint
+import diagnose_diffusion_endpoint as endpoint
 import train_innovation3_gigi_cdrdi as pipeline
 from cdrdi_geometry import spectral_project
 from innovation1 import terminal_residual_correction
@@ -64,6 +65,23 @@ def test_dry_run_has_no_torch_or_checkpoint_dependency():
     run = subprocess.run([sys.executable, '-c', code], cwd=Path(__file__).resolve().parents[1],
                          capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
+
+
+def test_existing_sam_regions_use_quartiles_and_exclude_one_pixel_border():
+    h = torch.arange(64, dtype=torch.float32).reshape(1, 8, 8)
+    interior = h[:, 1:-1, 1:-1]
+    angle = torch.full((1, 8, 8), 80.)
+    angle[:, 1:-1, 1:-1] = 15.
+    angles = angle[:, 1:-1, 1:-1]
+    angles[interior <= torch.quantile(interior, .25)] = 5.
+    angles[interior >= torch.quantile(interior, .75)] = 30.
+    radians = torch.deg2rad(angle)
+    prediction = torch.stack([radians.cos(), radians.sin()], dim=1)
+    gt = torch.zeros_like(prediction)
+    gt[:, 0] = 1.
+    high, low = pipeline._region_sam(prediction, gt, h, .25)
+    assert high == pytest.approx(30., abs=1e-4)
+    assert low == pytest.approx(5., abs=1e-4)
 
 
 def test_actual_four_arm_runner_mode_loading_residuals_and_exports(tmp_path, monkeypatch):
@@ -120,6 +138,7 @@ def test_actual_four_arm_runner_mode_loading_residuals_and_exports(tmp_path, mon
     assert len(compact) == 4
     assert {(r['Diffusion_output'], r['HPGC']) for r in compact} == {
         ('state', 'off'), ('state', 'on'), ('terminal_correction', 'off'), ('terminal_correction', 'on')}
+    assert all(np.isfinite(float(r[key])) for r in compact for key in ('SAM_HIGH', 'SAM_LOW'))
     with (output/'per_sample.csv').open() as f:
         rows = list(csv.DictReader(f))
     assert len(rows) == 4 * args.cases
@@ -131,6 +150,12 @@ def test_actual_four_arm_runner_mode_loading_residuals_and_exports(tmp_path, mon
     traces = json.loads((output/'traces.json').read_text())
     for index, trace in enumerate(traces):
         with np.load(output/trace['archive']) as saved:
+            h = pipeline.ranked_msi_heterogeneity(torch.tensor(saved['hr_msi']))
+            for name in entry.OUTPUTS:
+                high, low = pipeline._region_sam(torch.tensor(saved[name]), torch.tensor(saved['gt']), h, .25)
+                row = next(r for r in rows if r['case'] == str(trace['case']) and r['output'] == name)
+                assert float(row['SAM_HIGH']) == pytest.approx(high, abs=1e-7)
+                assert float(row['SAM_LOW']) == pytest.approx(low, abs=1e-7)
             process = pipeline._process_from_estimate(base, torch.tensor(saved['estimated_rigid']), torch.tensor(saved['estimated_local']))
             corrected, _ = terminal_residual_correction(torch.tensor(saved['state_x0']), torch.tensor(saved['last_prediction']),
                                                        torch.tensor(saved['terminal_state']), process)
@@ -144,3 +169,32 @@ def test_actual_four_arm_runner_mode_loading_residuals_and_exports(tmp_path, mon
     # Existing results cannot be silently replaced.
     with pytest.raises(FileExistsError):
         entry.main(cli)
+    # Simulate a completed older run without region columns, then backfill
+    # without constructing/loading either the diffusion or any refiner model.
+    import hashlib
+    old_values = {(r['Diffusion_output'], r['HPGC']): (r['PSNR'], r['SAM'], r['SAM_HIGH'], r['SAM_LOW']) for r in compact}
+    archive_hashes = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in output.rglob('*.npz')}
+    for row in rows:
+        row.pop('SAM_HIGH'); row.pop('SAM_LOW')
+    endpoint.write_csv(output/'per_sample.csv', rows)
+    for row in manifest['summary']:
+        row.pop('SAM_HIGH'); row.pop('SAM_LOW')
+    manifest['args'].pop('region_fraction', None)
+    endpoint.write_json(output/'manifest.json', manifest)
+
+    def forbidden(*a, **kw):
+        raise AssertionError('Archive rescoring must not load checkpoints or build models')
+
+    monkeypatch.setattr(endpoint, 'checkpoint_record', forbidden)
+    monkeypatch.setattr(pipeline, '_build_frozen_models', forbidden)
+    monkeypatch.setattr(pipeline, '_build_refiner', forbidden)
+    entry.main(['--rescore_only', '--device', 'cpu', '--output_dir', str(output)])
+    with (output/'comparison.csv').open() as f:
+        restored = list(csv.DictReader(f))
+    for row in restored:
+        expected = old_values[row['Diffusion_output'], row['HPGC']]
+        assert tuple(float(row[k]) for k in ('PSNR', 'SAM', 'SAM_HIGH', 'SAM_LOW')) == pytest.approx(tuple(map(float, expected)), abs=1e-7)
+    assert {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in archive_hashes} == archive_hashes
+    rescored = json.loads((output/'manifest.json').read_text())
+    assert rescored['regions_rescored'] and rescored['region_sam']['fraction'] == .25
+    assert rescored['args']['protocol'] == manifest['args']['protocol']

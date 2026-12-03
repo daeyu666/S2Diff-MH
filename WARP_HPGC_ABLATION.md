@@ -68,3 +68,23 @@ PSNR gain / SAM reduction / ERGAS reduction 为正表示 HPGC 改善；E_H_chang
 普通生产推理、Registered 消融及 `compare_terminal_outputs.py` 均保持原行为。
 
 新增：可用 `--diffusion_output terminal_correction` 只选择该输出，不再要求 state 权重。另传入 `--residual_refiner_checkpoint` 可增加普通同参数量 Residual 的第三行；训练与测试命令见 [MIXED_RESIDUAL_MATCHED.md](MIXED_RESIDUAL_MATCHED.md)。原来的双模式四行命令保持有效。
+
+## SAM_HIGH / SAM_LOW
+
+终端日志、`per_sample.csv`、`summary.csv` 和 `comparison.csv` 现在包含 `SAM_HIGH`、`SAM_LOW`（单位为度），HPGC 配对增益及与 Residual 的配对差值也包含对应区域的 SAM 变化。
+
+直接复用原 HPGC 的 `_region_sam`：先去掉一圈边界像素，使用 HR-MSI 的 ranked heterogeneity，在有效光谱角与异质性值上计算分位数阈值；最高和最低各 25% 分别对应 HIGH 和 LOW，并列值按原来的 >= / <= 规则纳入。它不是 E_H/E_M 使用的物理重叠 ROI。默认 `--region_fraction 0.25`，改变分区比例无需重新训练。
+
+旧评测已保存 NPZ 时，可以只补算：
+
+```bash
+python ablate_warp_hpgc.py \
+  --rescore_only \
+  --output_dir outputs/ablation_warp_hpgc/PaviaU_state_and_terminal_correction \
+  --region_fraction 0.25 \
+  --device cpu
+```
+
+将 `output_dir` 替换成已完成的实际目录（包括使用 main_table 或 Residual 的结果目录）。补算使用该目录原来的观测、输出模式和采样协议，不按命令默认值重抽样；不需要原始数据集或任何模型权重。CSV 与 manifest 的区域指标会更新，NPZ 不变，无需 `--overwrite_output`。
+
+CPU/GPU 均可用于补算；若要保持评分设备一致，可指定原来的 CUDA 设备。跨设备可能存在微小浮点舍入差异，原有六项指标不会重算。未来正常运行原评测命令会自动输出两项区域 SAM。

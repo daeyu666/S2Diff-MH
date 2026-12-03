@@ -55,6 +55,7 @@ def write_comparison_reports(output, summary, rows):
         compact.append({
             "Condition": row["condition"], "Output": LABELS[row["output"]],
             **{metric: row["full_" + metric] for metric in METRICS},
+            **{key: row[key] for key in ("SAM_HIGH", "SAM_LOW") if key in row},
             "E_H": row["E_H"], "E_M": row["E_M"],
             "ROI_PSNR": row["PSNR"], "ROI_SAM": row["SAM"], "ROI_ERGAS": row["ERGAS"],
             "Patches": row["patches"], "Cases_per_patch": row["cases_per_patch"], "HPGC": False,

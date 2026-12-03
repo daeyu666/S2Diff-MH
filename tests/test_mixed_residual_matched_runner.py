@@ -108,6 +108,7 @@ def test_inherited_mixed_training_and_three_way_warp_test(tmp_path, monkeypatch)
         rows = list(csv.DictReader(handle))
     assert len(rows) == 3
     assert [row['Refiner'] for row in rows] == ['None', 'Residual Refiner (matched)', 'HPGC-Refiner']
+    assert all(np.isfinite(float(row[key])) for row in rows for key in ('SAM_HIGH', 'SAM_LOW'))
     assert {row['Diffusion_output'] for row in rows} == {'terminal_correction'}
     assert int(rows[0]['Params_refiner']) == 0
     assert abs(int(rows[1]['Params_refiner']) - int(rows[2]['Params_refiner'])) / int(rows[2]['Params_refiner']) <= .001

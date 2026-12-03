@@ -32,6 +32,8 @@ def parse_args(argv=None, *, defaults=None, description=None, configure_parser=N
     p.add_argument("--geometry_checkpoint", default="./checkpoints/PaviaU/PaviaU_recursive_k6_finalonly_500ep_lr1e4.pth")
     p.add_argument("--diffusion_checkpoint", default="./checkpoints/PaviaU/PaviaU_estimated_deform_diffusion_k9_stage2d_A.pth")
     p.add_argument("--refiner_checkpoint", default="", help="Optional frozen HPGC; applied only to original state_x0")
+    p.add_argument("--region_fraction", type=float, default=0.25,
+                   help="MSI-heterogeneity upper/lower quantile fractions for SAM_HIGH/SAM_LOW; existing 1-pixel crop")
     for name, default in (("geometry_steps", 9), ("geometry_base_channels", 32),
                           ("diffusion_steps", 12), ("diffusion_base_channels", 64),
                           ("time_dim", 256), ("spectral_hidden", 8), ("refine_hidden", 64),
@@ -75,6 +77,8 @@ def parse_args(argv=None, *, defaults=None, description=None, configure_parser=N
         p.error("geometry bounds must be nonnegative")
     if args.save_step_errors and not args.error_decomposition:
         p.error("--save_step_errors requires --error_decomposition")
+    if not 0 < args.region_fraction < 0.5:
+        p.error("region_fraction must lie in (0,0.5)")
     return args
 
 
@@ -298,6 +302,7 @@ def run_diagnostic(args, test_set, process, diffusion, estimate, srf, device, re
             item = test_set[sample]
             gt = item["gt"].unsqueeze(0).to(device=device, dtype=torch.float32)
             msi = item["hr_msi"].unsqueeze(0).to(device=device, dtype=torch.float32)
+            scoring_heterogeneity = pipeline.ranked_msi_heterogeneity(msi)
             h, w = gt.shape[-2:]
             # Exactly the legacy random evaluation sampler: reset per patch.
             generator = pipeline._make_generator(device, args.seed + 70000)
@@ -412,6 +417,9 @@ def run_diagnostic(args, test_set, process, diffusion, estimate, srf, device, re
                     if args.protocol == "main_table":
                         from fixed_deformation_protocol import calc_metrics
                         row.update({"full_"+k:v for k,v in calc_metrics(prediction,gt,args.scale_ratio).items()})
+                    high, low = pipeline._region_sam(prediction, gt, scoring_heterogeneity,
+                                                     getattr(args, "region_fraction", 0.25))
+                    row.update(SAM_HIGH=high, SAM_LOW=low)
                     if delta_hat is not None:
                         row["estimated_terminal_residual_L2"] = float(delta_hat.double().norm())
                         row["estimated_terminal_residual_RMS"] = float(delta_hat.double().square().mean().sqrt())
@@ -419,10 +427,11 @@ def run_diagnostic(args, test_set, process, diffusion, estimate, srf, device, re
                     print(f"ENDPOINT {condition} sample={sample+1} case={case+1} {name} "
                           f"ROI_PSNR={row['PSNR']:.5f} ROI_SAM={row['SAM']:.5f} "
                           f"FULL_PSNR={row['full_PSNR']:.5f} FULL_SAM={row['full_SAM']:.5f} "
+                          f"SAM_HIGH={row['SAM_HIGH']:.5f} SAM_LOW={row['SAM_LOW']:.5f} "
                           f"E_H={row['E_H']:.7f} E_M={row['E_M']:.7f}", flush=True)
                 write_csv(output / "per_sample.csv", rows)
                 write_json(output / "traces.json", traces)
-    metric_keys = [key for key in rows[0] if key in ("PSNR", "SAM", "ERGAS", "RMSE", "raw_RMSE", "E_H", "E_M", "HR_valid_pixels", "LR_valid_pixels") or key.startswith("full_")]
+    metric_keys = [key for key in rows[0] if key in ("PSNR", "SAM", "SAM_HIGH", "SAM_LOW", "ERGAS", "RMSE", "raw_RMSE", "E_H", "E_M", "HR_valid_pixels", "LR_valid_pixels") or key.startswith("full_")]
     summary = []
     for condition, name in dict.fromkeys((r["condition"], r["output"]) for r in rows):
         group = [r for r in rows if r["condition"] == condition and r["output"] == name]

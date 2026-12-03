@@ -66,7 +66,7 @@ Residual 与 HPGC 接收同一个校正基础输出、MSI、物理残差和异�
 
 ## 结果
 
-- `comparison.csv`：None / Residual Refiner (matched) / HPGC-Refiner 三行，包含参数量和六项常规指标及 E_H/E_M。
+- `comparison.csv`：None / Residual Refiner (matched) / HPGC-Refiner 三行，包含参数量、六项常规指标、SAM_HIGH/SAM_LOW 及 E_H/E_M。
 - `paired_hpgc_vs_residual.csv`：每个 Warp 观测上完整 HPGC 相对普通 Residual 的 PSNR、SAM、ERGAS 配对变化。
 - `hpgc_gains.csv`：完整 HPGC 相对无精修的平均收益。
 - `manifest.json`：所用的四份权重、匹配参数报告、观测设置和输出模式。Residual 必须对应同一个混合 Full 参考；具备训练参考哈希时校验一致。

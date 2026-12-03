@@ -17,8 +17,8 @@ from pathlib import Path
 from statistics import mean
 
 
-def parse_args(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+def parse_args(argv=None, *, defaults=None, description=None):
+    p = argparse.ArgumentParser(description=description or __doc__)
     p.add_argument("--dataset", choices=["PaviaU"], default="PaviaU")
     p.add_argument("--data_root", default="./data/raw")
     p.add_argument("--device", default="cuda:0")
@@ -52,6 +52,8 @@ def parse_args(argv=None):
     p.add_argument("--oracle_only", action="store_true", help="CPU controls only; no data/checkpoints required")
     p.add_argument("--dry_run", action="store_true")
     p.set_defaults(stage="test", batch_size=1, num_workers=0)
+    if defaults:
+        p.set_defaults(**defaults)
     args = p.parse_args(argv)
     if args.cases is None:
         args.cases = 10 if args.protocol == "main_table" else 3
@@ -277,6 +279,9 @@ def run_diagnostic(args, test_set, process, diffusion, estimate, srf, device, re
     import torch
     import train_innovation3_gigi_cdrdi as pipeline
     from cdrdi_geometry import sample_synthetic_geometry
+    compare_three = getattr(args, "compare_terminal_outputs", False)
+    if compare_three and (refiner is not None or refine is not None or args.refiner_checkpoint):
+        raise ValueError("Three-output comparison is diffusion-only: do not supply an HPGC refiner")
     output = Path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
     count = min(len(test_set), args.max_samples) if args.max_samples else len(test_set)
@@ -340,6 +345,13 @@ def run_diagnostic(args, test_set, process, diffusion, estimate, srf, device, re
                     # GT used only after reconstruction for diagnostic scoring/offset audit.
                     delta = pair["terminal_state"] - acquisition.state_at(gt, acquisition.total_steps)
                     endpoints = {key: pair[key] for key in ("state_x0", "last_prediction")}
+                    delta_hat = None
+                    if compare_three:
+                        from innovation1 import terminal_residual_correction
+                        corrected, delta_hat = terminal_residual_correction(
+                            pair["state_x0"], pair["last_prediction"], pair["terminal_state"], acquisition
+                        )
+                        endpoints["corrected_x0"] = corrected
                     if refiner is not None:
                         endpoints["state_x0_refined"] = refine(pair["state_x0"], msi, observed, acquisition)
                 stem = f"{condition}/sample{sample+1:04d}_case{case+1:03d}"
@@ -351,6 +363,8 @@ def run_diagnostic(args, test_set, process, diffusion, estimate, srf, device, re
                            "true_rigid": truth_rigid, "true_local": truth_local,
                            "estimated_rigid": rigid, "estimated_local": local,
                            **{k: v for k, v in pair.items() if torch.is_tensor(v)}, **endpoints}
+                if delta_hat is not None:
+                    tensors["estimated_terminal_residual"] = delta_hat
                 case_decomposition = None
                 if collector is not None:
                     case_decomposition, diagnostic_tensors = collector.finish(pair)
@@ -387,6 +401,9 @@ def run_diagnostic(args, test_set, process, diffusion, estimate, srf, device, re
                     if args.protocol == "main_table":
                         from fixed_deformation_protocol import calc_metrics
                         row.update({"full_"+k:v for k,v in calc_metrics(prediction,gt,args.scale_ratio).items()})
+                    if delta_hat is not None:
+                        row["estimated_terminal_residual_L2"] = float(delta_hat.double().norm())
+                        row["estimated_terminal_residual_RMS"] = float(delta_hat.double().square().mean().sqrt())
                     rows.append(row)
                     print(f"ENDPOINT {condition} sample={sample+1} case={case+1} {name} "
                           f"ROI_PSNR={row['PSNR']:.5f} ROI_SAM={row['SAM']:.5f} "
@@ -402,11 +419,16 @@ def run_diagnostic(args, test_set, process, diffusion, estimate, srf, device, re
                         "cases_per_patch": len(group)//count,
                         **{k: mean(r[k] for r in group) for k in metric_keys}})
     write_csv(output / "summary.csv", summary)
+    if compare_three:
+        from compare_terminal_outputs import write_comparison_reports
+        write_comparison_reports(output, summary, rows)
     return summary
 
 
-def main(argv=None):
-    args = parse_args(argv)
+def main(argv=None, *, args=None):
+    args = parse_args(argv) if args is None else args
+    if getattr(args, "compare_terminal_outputs", False) and args.refiner_checkpoint:
+        raise ValueError("Three-output comparison is diffusion-only: omit --refiner_checkpoint")
     print(json.dumps(vars(args), ensure_ascii=False, indent=2), flush=True)
     if args.dry_run:
         return
@@ -420,6 +442,9 @@ def main(argv=None):
     # CPU oracle checks are cheap and require neither data nor learned weights.
     with torch.no_grad():
         controls = oracle_controls(error_decomposition=args.error_decomposition)
+        if getattr(args, "compare_terminal_outputs", False):
+            from diagnose_terminal_residual_correction import oracle_controls as corrected_controls
+            controls += [{"stage": "terminal_correction", **row} for row in corrected_controls()]
     write_json(output / "oracle_controls.json", controls)
     print("ORACLE_CONTROLS: zero/nonzero residual passed", flush=True)
     if args.oracle_only:
@@ -435,6 +460,9 @@ def main(argv=None):
     if args.refiner_checkpoint:
         roles["refiner"] = args.refiner_checkpoint
     records = {role: checkpoint_record(path, args.dataset) for role, path in roles.items()}
+    if getattr(args, "compare_terminal_outputs", False):
+        from compare_terminal_outputs import validate_comparison_checkpoints
+        validate_comparison_checkpoints(args, records)
     cfg = pipeline._config(args)
     _, test_loader, info = pipeline.build_loaders(cfg)
     process = pipeline.build_progressive_process(cfg)
@@ -473,6 +501,13 @@ def main(argv=None):
                 "aggregation": "equal cases within each patch then equal patches; primary metrics use masks; full_* provides original full-frame convention",
                 "archive_layout": "batch-first B,C,H,W; raw float32; boolean masks; never normalized per output",
                 "refiner": "original state_x0 input only; same frozen weights; no retraining",
+                "three_output_comparison": {
+                    "enabled": getattr(args, "compare_terminal_outputs", False),
+                    "hpgc_used": False if getattr(args, "compare_terminal_outputs", False) else bool(refiner),
+                    "correction": "state_x0 - (terminal_observation_lift - L_T(last_prediction)); no GT, no clipping",
+                    "predictor_calls_per_observation": args.diffusion_steps,
+                    "outputs": ["state_x0", "last_prediction", "corrected_x0"] if getattr(args, "compare_terminal_outputs", False) else ["state_x0", "last_prediction"],
+                },
                 "error_decomposition": {"enabled": args.error_decomposition,
                     "formula": "x0-X = delta_T + sum_t (L_(t-1)(e_t)-L_t(e_t)), e_t=prediction_t-X",
                     "assumptions": "L0=I, fixed geometry, image-independent linear L_t; verified numerically",
@@ -482,6 +517,8 @@ def main(argv=None):
                     "scopes": "full and common HR ROI; valid masks are never inserted inside L_t",
                     "save_step_errors": args.save_step_errors},
                 "oracle_controls": controls}
+    if getattr(args, "compare_terminal_outputs", False):
+        manifest["refiner"] = "disabled; all three outputs are pre-HPGC diffusion estimates"
     write_json(output / "manifest.json", manifest)
     with torch.no_grad():
         manifest["summary"] = run_diagnostic(args, test_loader.dataset, process, diffusion, estimate,

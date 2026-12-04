@@ -1,5 +1,7 @@
 # Single-step Direct / Generic Cold：相同骨干的递推范式对照
 
+新增mixed从零训练与主表100-case Warp测试，使用 `--train_condition mixed`；见 [MIXED_RECONSTRUCTION_CONTROLS.md](MIXED_RECONSTRUCTION_CONTROLS.md)。下述Registered默认协议、路径与旧权重保持兼容。
+
 运行入口：`train_reconstruction_controls.py`。
 只研究配准条件下 Innovation-1 的基础重建，不接入 CDRDI、HPGC-Refiner。
 这两项需要从零训练，不能把物理扩散内部的 Raw-MSI Direct predictor

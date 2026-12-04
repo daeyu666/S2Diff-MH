@@ -74,7 +74,8 @@ class MatchedObservationProcess:
 
     def sample_timesteps(self, batch_size, *, rng, device, boundary_probability, boundary_radius):
         # A private stream cannot perturb the dataset's Python-random flips.
-        boundary = self.trajectory.transition_timesteps(radius=boundary_radius)
+        trajectory = getattr(self.trajectory, "base_process", self.trajectory)
+        boundary = trajectory.transition_timesteps(radius=boundary_radius)
         values = [rng.choice(boundary) if boundary and rng.random() < boundary_probability
                   else rng.randint(1, self.total_steps) for _ in range(batch_size)]
         return torch.tensor(values, dtype=torch.long, device=device)
@@ -102,9 +103,9 @@ def build_model(cfg, info, device):
         residual_prediction=True).to(device)
 
 
-def training_prediction(model, process, gt, hr_msi, cfg, rng):
+def training_prediction(model, process, gt, hr_msi, cfg, rng, *, observed_lr=None):
     with torch.no_grad():
-        lr_hsi = process.terminal_observation(gt)
+        lr_hsi = process.terminal_observation(gt) if observed_lr is None else observed_lr
         if cfg.experiment == "single_step":
             x_t = process.terminal_state(lr_hsi, target_size=tuple(hr_msi.shape[-2:]))
             timesteps = torch.full((gt.shape[0],), process.total_steps, device=gt.device, dtype=torch.long)

@@ -43,6 +43,8 @@ checkpoints/mixed_reconstruction_controls/PaviaU/PaviaU_generic_cold_mixed_termi
 
 另存 `_last.pth`。续训用相应的 `--resume ..._last.pth --epochs 新的总轮数`，其他设置保持一致；不支持把Registered predictor作为mixed初始化。冻结的CDRDI权重内容、递推深度、SRF、数据和训练设置写入协议并在加载时检查。
 
+Batch 修复：Mixed Cold 的几何绑定于整批样本，按时间步生成训练状态时需保持图像与几何的 batch 对应。已修复 `geometry batch=4 does not match data batch=1`，保持 batch=4 即可；覆盖了不同时间步、重复时间步和末尾不足整批的情况。已完成的 Single-step 不需重训。Generic 首次失败若仅留下同名日志，可仅在 Generic 训练命令加入 `--overwrite` 从头重跑；有有效 `_last.pth` 时优先用 `--resume` 保留进度，不与 overwrite 同用。
+
 ## 两组如何使用相同几何信息
 
 冻结CDRDI仅从观测估计 `phi_hat`，共同构造deformation-aware physical终端回投q。不显式逆重采样实际LR-HSI。

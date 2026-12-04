@@ -64,11 +64,26 @@ class MatchedObservationProcess:
 
     @torch.no_grad()
     def training_state(self, gt, lr_hsi, timesteps):
+        if gt.ndim != 4:
+            raise ValueError("gt must be BxCxHxW")
+        if timesteps.ndim != 1 or timesteps.shape[0] != gt.shape[0]:
+            raise ValueError("timesteps must have shape [B]")
         if torch.any((timesteps < 1) | (timesteps > self.total_steps)):
             raise ValueError("Anchored training states require 1 <= t <= T")
         terminal = self.terminal_state(lr_hsi, target_size=tuple(gt.shape[-2:]))
         delta = terminal - self.state_at(gt, self.total_steps)
-        state = batch_state_at(self, gt, timesteps) + delta
+        if hasattr(self.observation_process, "rigid"):
+            # Geometry is fixed for the ORIGINAL batch. Slicing only gt by
+            # timestep would pair 1/2 selected images with all B geometries.
+            # Evaluate each required state with the intact batch, then select
+            # its rows. This preserves image/rigid/local correspondence.
+            state = torch.empty_like(gt)
+            for t_value in torch.unique(timesteps, sorted=True):
+                mask = timesteps == t_value
+                state[mask] = self.state_at(gt, int(t_value.item()))[mask]
+        else:
+            state = batch_state_at(self, gt, timesteps)
+        state = state + delta
         # Avoid cancellation roundoff at the actual observation boundary.
         return torch.where((timesteps == self.total_steps)[:, None, None, None], terminal, state)
 

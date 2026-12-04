@@ -196,3 +196,68 @@ def test_mixed_protocol_rejects_registered_control_and_other_geometry(setup, tmp
     other = copy.copy(cfg)
     other.geometry_steps += 1
     assert runner.protocol_signature(other, info) != signature
+
+
+@pytest.mark.parametrize('experiment', ['generic_cold', 'physical_cold'])
+@pytest.mark.parametrize('times', [[1, 2, 3, 4], [2, 2, 1, 4], [1, 3]])
+def test_batched_timestep_states_preserve_each_samples_geometry(setup, experiment, times):
+    config, info, original_gt, _, _ = setup
+    cfg = config(experiment)
+    runtime = mixed.MixedControlContext(cfg, info, 'cpu')
+    batch = len(times)
+    gt = original_gt.repeat(batch, 1, 1, 1)
+    gt = (gt + torch.arange(batch)[:, None, None, None] * .01).clamp_max(.99)
+    rigid = torch.tensor([[.2, -.3, .1], [1.3, -.6, .4], [-1.8, .9, -.8], [2.4, .3, -1.]])[:batch]
+    local = torch.zeros(batch, 2, 32, 32)
+    grid = torch.linspace(-1, 1, 32)
+    for i in range(batch):
+        local[i, 0] = .1 * (i+1) * grid[:, None].sin()
+        local[i, 1] = .1 * (i+1) * grid[None, :].cos()
+    truth = rigid.clone()
+    truth[:, 0] += .6
+    observed = DeformationAwareProgressiveDegradation(runtime.physical, rigid=truth, local_field=local * 1.1).terminal_observation(gt)
+    process = runtime.from_geometry(rigid, local)
+    timesteps = torch.tensor(times)
+    actual = process.training_state(gt, observed, timesteps)
+    expected = []
+    for index, t in enumerate(times):
+        individual = runtime.from_geometry(rigid[index:index+1], local[index:index+1])
+        x = gt[index:index+1]
+        terminal = individual.terminal_state(observed[index:index+1], target_size=(32, 32))
+        expected.append(terminal if t == cfg.diffusion_steps else
+                        individual.state_at(x, t) + terminal - individual.state_at(x, cfg.diffusion_steps))
+    torch.testing.assert_close(actual, torch.cat(expected), atol=2e-5, rtol=2e-5)
+    terminal_mask = timesteps == cfg.diffusion_steps
+    if terminal_mask.any():
+        q = process.terminal_state(observed, target_size=(32, 32))
+        torch.testing.assert_close(actual[terminal_mask], q[terminal_mask], atol=0, rtol=0)
+    if len(times) == 4:
+        # This is the old slicing path: images are filtered but fixed geometry
+        # is not. Keep the exact user-reported failure covered by the fixture.
+        from innovation1 import batch_state_at
+        with pytest.raises(ValueError, match='geometry batch=4 does not match data batch='):
+            batch_state_at(process, gt, timesteps)
+
+
+def test_real_generic_training_with_batch_four_and_partial_last_batch(setup, monkeypatch):
+    config, info, _, _, validation = setup
+    cfg = config('generic_cold', '--batch_size', '4')
+    info = {**info, 'train_samples': 6}
+    generator = torch.Generator().manual_seed(128)
+    gt = .05 + .8 * torch.rand(6, 7, 32, 32, generator=generator)
+    msi = spectral_project(gt, torch.tensor(info['srf_weights']))
+    dataset = [{'gt': x, 'hr_msi': y} for x, y in zip(gt, msi)]
+    loader = torch.utils.data.DataLoader(dataset, batch_size=4)
+    sampled_batches = []
+
+    def distinct_steps(self, batch_size, *, device, **kwargs):
+        sampled_batches.append(batch_size)
+        return torch.arange(1, batch_size+1, device=device)
+
+    monkeypatch.setattr(controls.MatchedObservationProcess, 'sample_timesteps', distinct_steps)
+    paths = runner.train(cfg, loader, validation, info, 'cpu')
+    state = torch.load(paths['last'], weights_only=False)
+    assert sampled_batches == [4, 2]
+    assert state['epoch'] == 1 and state['updates'] == 2
+    assert state['extra']['configuration']['batch_size'] == 4
+    assert np.isfinite(state['validation']['PSNR'])
